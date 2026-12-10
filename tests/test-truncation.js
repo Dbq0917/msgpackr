@@ -59,6 +59,9 @@ suite('truncated encodings', function () {
 	for (const [configLabel, options] of Object.entries(configs)) {
 		test(configLabel, () => {
 			for (const [label, value] of Object.entries(values)) {
+				// out-of-safe-range int64 values are loudly rejected with int64AsType: 'number'
+				if (options.int64AsType === 'number' && label === 'bigints')
+					continue;
 				// separate copies so a packr and unpackr can share structures
 				const encoded = new Packr({ ...options }).pack(value);
 				const unpackr = new Unpackr({ ...options });

@@ -394,6 +394,8 @@ export function read() {
 					// this does rounding of numbers that were encoded in 32-bit float to nearest significant decimal digit that could be preserved
 					let multiplier = mult10[((src[position] & 0x7f) << 1) | (src[position + 1] >> 7)];
 					position += 4;
+					if (value === 0)
+						return value; // zero is exact in float32; rounding would also turn -0 into +0
 					return ((multiplier * value + (value > 0 ? 0.5 : -0.5)) >> 0) / multiplier;
 				}
 				position += 4;
@@ -417,6 +419,8 @@ export function read() {
 				if (currentUnpackr.int64AsType === 'number') {
 					value = dataView.getUint32(position) * 0x100000000;
 					value += dataView.getUint32(position + 4);
+					if (value > 9007199254740991) // Number.MAX_SAFE_INTEGER
+						throw unsafeInt64Error(dataView.getBigUint64(position));
 				} else if (currentUnpackr.int64AsType === 'string') {
 					value = dataView.getBigUint64(position).toString();
 				} else if (currentUnpackr.int64AsType === 'auto') {
@@ -442,6 +446,8 @@ export function read() {
 				if (currentUnpackr.int64AsType === 'number') {
 					value = dataView.getInt32(position) * 0x100000000;
 					value += dataView.getUint32(position + 4);
+					if (value > 9007199254740991 || value < -9007199254740991)
+						throw unsafeInt64Error(dataView.getBigInt64(position));
 				} else if (currentUnpackr.int64AsType === 'string') {
 					value = dataView.getBigInt64(position).toString();
 				} else if (currentUnpackr.int64AsType === 'auto') {
@@ -545,14 +551,27 @@ export function read() {
 	}
 }
 const validName = /^[a-zA-Z_$][a-zA-Z\d_$]*$/;
+// reads the freezeData rule of whichever unpackr is decoding right now; passed into compiled
+// structure readers so the rule is evaluated at read time, not frozen at compile time
+function isFreezeData() {
+	return currentUnpackr.freezeData;
+}
+function unsafeInt64Error(exactValue) {
+	return new RangeError('Integer value ' + exactValue + ' is outside the safe integer range and can not be' +
+		' decoded exactly as a number; use int64AsType: "auto", "string", or the default (bigint) so no value is silently rounded');
+}
 function createStructureReader(structure, firstId) {
 	function readObject() {
 		// This initial function is quick to instantiate, but runs slower. After several iterations pay the cost to build the faster function
 		if (readObject.count++ > inlineObjectReadThreshold) {
 			let optimizedReadObject;
 			try {
-				optimizedReadObject = structure.read = (new Function('r', 'return function(){return ' + (currentUnpackr.freezeData ? 'Object.freeze' : '') +
-					'({' + structure.map(key => key === '__proto__' ? '__proto_:r()' : validName.test(key) ? key + ':r()' : ('[' + JSON.stringify(key) + ']:r()')).join(',') + '})}'))(read);
+				// the freezeData rule is read through isFreezeData() on every call, so a reader
+				// compiled under one side's rules is never stale when shared structures are
+				// decoded under different rules (e.g. reconciliation vs. reporting)
+				optimizedReadObject = structure.read = (new Function('r', 'f', 'return function(){var o={' +
+					structure.map(key => key === '__proto__' ? '__proto_:r()' : validName.test(key) ? key + ':r()' : ('[' + JSON.stringify(key) + ']:r()')).join(',') +
+					'};return f()?Object.freeze(o):o}'))(read, isFreezeData);
 			} catch(error) {
 				// in CF workers, the new Function call could begin to fail at any point in time
 				inlineObjectReadThreshold = Infinity; // disable going forward
@@ -1491,6 +1510,8 @@ let u8Array = new Uint8Array(f32Array.buffer, 0, 4);
 export function roundFloat32(float32Number) {
 	f32Array[0] = float32Number;
 	let multiplier = mult10[((u8Array[3] & 0x7f) << 1) | (u8Array[2] >> 7)];
+	if (float32Number === 0)
+		return float32Number; // keep the sign of zero
 	return ((multiplier * float32Number + (float32Number > 0 ? 0.5 : -0.5)) >> 0) / multiplier;
 }
 // Marker for downstream libraries (e.g. structon) to detect per-instance

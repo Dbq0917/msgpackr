@@ -587,7 +587,12 @@ export class Packr extends Unpackr {
 				}
 				position += length;
 			} else if (type === 'number') {
-				if (value >>> 0 === value) {// positive integer, 32-bit or less
+				if (Object.is(value, -0)) {
+					// negative zero is exact in 32-bit float, the smallest encoding that keeps the sign
+					target[position++] = 0xca;
+					targetView.setFloat32(position, value);
+					position += 4;
+				} else if (value >>> 0 === value) {// positive integer, 32-bit or less
 					// positive uint
 					if (value < 0x20 || (value < 0x80 && this.useRecords === false) || (value < 0x40 && !this._writeStruct)) {
 						target[position++] = value;

@@ -1775,8 +1775,17 @@ suite('msgpackr basic tests', function() {
 			int64AsType: 'number'
 		});
 		var serialized = packr.pack(data);
-		var deserialized = packr.unpack(serialized);
-		assert.deepEqual(deserialized.a, 325283295382932843);
+		// 325283295382932843 is outside the safe integer range: decoding it as a number must
+		// fail loudly instead of silently rounding to a different value
+		assert.throws(() => packr.unpack(serialized), RangeError, /safe integer range/);
+		// values within the safe range still decode as numbers
+		var safeSerialized = packr.pack({ a: 325283295382932n, b: 9007199254740991n, c: -9007199254740991n });
+		var deserialized = packr.unpack(safeSerialized);
+		assert.deepEqual(deserialized, { a: 325283295382932, b: 9007199254740991, c: -9007199254740991 });
+		assert.strictEqual(typeof deserialized.a, 'number');
+		// the boundaries of the unsafe range, in both directions
+		assert.throws(() => packr.unpack(packr.pack({ a: 9007199254740992n })), RangeError, /safe integer range/);
+		assert.throws(() => packr.unpack(packr.pack({ a: -9007199254740992n })), RangeError, /safe integer range/);
 	});
 	test('int64AsNumber compatibility', function() {
 		// https://github.com/kriszyp/msgpackr/pull/85
@@ -1787,8 +1796,10 @@ suite('msgpackr basic tests', function() {
 			int64AsNumber: true
 		});
 		var serialized = packr.pack(data);
-		var deserialized = packr.unpack(serialized);
-		assert.deepEqual(deserialized.a, 325283295382932843);
+		// int64AsNumber maps to int64AsType: 'number', so out-of-range values are loudly rejected
+		assert.throws(() => packr.unpack(serialized), RangeError, /safe integer range/);
+		var deserialized = packr.unpack(packr.pack({ a: 325283295382932n }));
+		assert.strictEqual(deserialized.a, 325283295382932);
 	});
 	test('bigint to auto (float or bigint)', function() {
 		var data = {
@@ -1910,12 +1921,75 @@ suite('msgpackr basic tests', function() {
 			exponential: 0.234e123,
 			tiny: 3.233e-120,
 			zero: 0,
-			//negativeZero: -0,
+			negativeZero: -0,
 			Infinity: Infinity
 		};
 		var serialized = pack(data);
 		var deserialized = unpack(serialized);
 		assert.deepEqual(deserialized, data);
+	});
+	test('negative zero round-trips as negative zero', function(){
+		for (const options of [{}, { useRecords: false }, { useFloat32: 1 }, { useFloat32: 4 }, { structuredClone: true }]) {
+			let packr = new Packr(options);
+			let unpackr = new Unpackr(options);
+			let deserialized = unpackr.unpack(packr.pack({ amount: -0, other: 0 }));
+			assert.isTrue(Object.is(deserialized.amount, -0), 'amount lost its sign with options ' + JSON.stringify(options));
+			assert.isTrue(Object.is(deserialized.other, 0) && !Object.is(deserialized.other, -0), 'positive zero must stay positive zero');
+			// and the plain function API
+			assert.isTrue(Object.is(unpack(pack(-0)), -0));
+		}
+		assert.isTrue(Object.is(roundFloat32(-0), -0), 'roundFloat32 must not turn -0 into +0');
+	});
+	test('structure readers follow the current rules when structures are shared', function(){
+		// two sides of a pipeline (e.g. reconciliation and reporting) share a structures
+		// store but run with different rules; a reader compiled under one side's rules
+		// must not be reused for the other side
+		let structures = [];
+		let packr = new Packr({ structures });
+		let lax = new Unpackr({ structures });
+		let strict = new Unpackr({ structures, freezeData: true });
+		let data = packr.pack({ a: 1, b: 2 });
+		// unpack enough times on the lax side to compile and cache the optimized reader
+		for (let i = 0; i < 6; i++)
+			assert.isFalse(Object.isFrozen(lax.unpack(data)));
+		assert.isTrue(Object.isFrozen(strict.unpack(data)), 'strict side must get frozen data even after the lax side compiled the reader');
+		// and the other way around
+		let structures2 = [];
+		let packr2 = new Packr({ structures: structures2 });
+		let strict2 = new Unpackr({ structures: structures2, freezeData: true });
+		let lax2 = new Unpackr({ structures: structures2 });
+		let data2 = packr2.pack({ a: 1, b: 2 });
+		for (let i = 0; i < 6; i++)
+			assert.isTrue(Object.isFrozen(strict2.unpack(data2)));
+		assert.isFalse(Object.isFrozen(lax2.unpack(data2)), 'lax side must get unfrozen data even after the strict side compiled the reader');
+	});
+	test('both sides of a pipeline decode the same messages to the same cells and count', function(){
+		let structures = [];
+		let packr = new Packr({ structures });
+		let reconciliation = new Unpackr({ structures });
+		let reporting = new Unpackr({ structures, freezeData: true });
+		let messages = [];
+		for (let i = 0; i < 100; i++) {
+			messages.push(packr.pack({
+				orderId: 'ORD-' + i,
+				remark: '',
+				subtotal: -0,
+				count: i,
+				amount: 123456789.01,
+				memo: i % 3 ? null : 'x'.repeat(40)
+			}));
+		}
+		let stream = Buffer.concat(messages.map(m => Buffer.from(m)));
+		let sideA = reconciliation.unpackMultiple(stream);
+		let sideB = reporting.unpackMultiple(stream);
+		assert.strictEqual(sideA.length, 100);
+		assert.strictEqual(sideA.length, sideB.length, 'record counts must agree');
+		for (let i = 0; i < 100; i++) {
+			assert.deepStrictEqual(sideA[i], sideB[i]);
+			assert.isTrue(Object.is(sideA[i].subtotal, -0), 'negative zero must survive on row ' + i);
+			assert.strictEqual(sideA[i].remark, '', 'empty string cell must be present on row ' + i);
+			assert.isTrue('remark' in sideA[i] && 'memo' in sideA[i], 'no cell may go missing on row ' + i);
+		}
 	});
 	test('bigint', function(){
 		var data = {
