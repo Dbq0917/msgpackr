@@ -65,6 +65,8 @@ export class Packr extends Unpackr {
 		let instancePacking = false;
 		let reentrantDepth = 0;
 		let pendingNestedStructures = null;
+		let packCallDepth = 0;
+		const PACK_STACK_SAFE_DEPTH = 96;
 
 		this.pack = this.encode = function(value, encodeOptions) {
 			if (packing) {
@@ -469,7 +471,7 @@ export class Packr extends Unpackr {
 				pack(value[i]);
 			}
 		};
-		const pack = (value) => {
+		const packRecursive = (value) => {
 			if (position > safeEnd)
 				target = makeRoom(position);
 
@@ -858,6 +860,16 @@ export class Packr extends Unpackr {
 				throw new Error('Unknown type: ' + type);
 			}
 		};
+		const pack = (value) => {
+			if (packCallDepth >= PACK_STACK_SAFE_DEPTH)
+				return packDeepValue(value);
+			packCallDepth++;
+			try {
+				return packRecursive(value);
+			} finally {
+				packCallDepth--;
+			}
+		};
 
 		const writePlainObject = (this.variableMapSize || this.coercibleKeyAsNumber || this.skipValues) ? (object) => {
 			// this method is slightly slower, but generates "preferred serialization" (optimally small for smaller objects)
@@ -1128,6 +1140,214 @@ export class Packr extends Unpackr {
 				target[insertionOffset + start] = keysTarget[0];
 			}
 		};
+		function packDeepValue(rootValue) {
+			const stack = [{ kind: 'value', value: rootValue }];
+			const assertAcyclic = (root) => {
+				const states = new WeakMap();
+				const walk = [[root, false]];
+				while (walk.length) {
+					const [value, exiting] = walk.pop();
+					if (value === null || typeof value !== 'object' && typeof value !== 'function')
+						continue;
+					if (exiting) {
+						states.set(value, 2);
+						continue;
+					}
+					const state = states.get(value);
+					if (state === 2)
+						continue;
+					if (state === 1)
+						throw new RangeError('Circular reference cannot be serialized without structuredClone: true or a reference-aware encoding option');
+					states.set(value, 1);
+					walk.push([value, true]);
+					let children;
+					if (Array.isArray(value))
+						children = value;
+					else if (value instanceof Map) {
+						children = [];
+						for (const [key, entryValue] of value)
+							children.push(key, entryValue);
+					} else if (value instanceof Set)
+						children = Array.from(value);
+					else if (value instanceof Error) {
+						children = [value.name, value.message, value.cause];
+						if (typeof AggregateError === 'function' && value instanceof AggregateError)
+							children.push(value.errors);
+					} else if (value instanceof Date || value instanceof RegExp || value instanceof ArrayBuffer || ArrayBuffer.isView(value))
+						children = [];
+					else
+						children = Object.values(value);
+					for (let i = children.length - 1; i >= 0; i--)
+						walk.push([children[i], false]);
+				}
+			};
+			if (!referenceMap)
+				assertAcyclic(rootValue);
+
+			const ensureRoom = (needed) => {
+				if (position + needed > safeEnd)
+					target = makeRoom(position + needed);
+			};
+			const writeArrayHeader = (length) => {
+				if (position > safeEnd)
+					target = makeRoom(position);
+				if (length < 0x10) {
+					target[position++] = 0x90 | length;
+				} else if (length < 0x10000) {
+					target[position++] = 0xdc;
+					target[position++] = length >> 8;
+					target[position++] = length & 0xff;
+				} else {
+					target[position++] = 0xdd;
+					targetView.setUint32(position, length);
+					position += 4;
+				}
+			};
+			const writeMapHeader = (length) => {
+				if (position > safeEnd)
+					target = makeRoom(position);
+				if (length < 0x10) {
+					target[position++] = 0x80 | length;
+				} else if (length < 0x10000) {
+					target[position++] = 0xde;
+					target[position++] = length >> 8;
+					target[position++] = length & 0xff;
+				} else {
+					target[position++] = 0xdf;
+					targetView.setUint32(position, length);
+					position += 4;
+				}
+			};
+			const writeReferencePointer = (referee) => {
+				if (!referee.id) {
+					let idsToInsert = referenceMap.idsToInsert || (referenceMap.idsToInsert = []);
+					referee.id = idsToInsert.push(referee);
+				}
+				ensureRoom(6);
+				target[position++] = 0xd6;
+				target[position++] = 0x70;
+				targetView.setUint32(position, referee.id);
+				position += 4;
+			};
+			const usesRegisteredExtension = (value) => {
+				for (let i = 0, l = extensions.length; i < l; i++) {
+					let extensionClass = extensionClasses[i];
+					if (!(value instanceof extensionClass))
+						continue;
+					if (value.constructor !== extensionClass && i >= l - builtInExtensionCount &&
+							packr.useToJSON !== false && value.toJSON !== undefined &&
+							value.toJSON !== dateToJSON && !ArrayBuffer.isView(value))
+						return false;
+					return true;
+				}
+				return false;
+			};
+			const pushPlainPairs = (object, keys) => {
+				let entries = keys;
+				if (packr.skipValues)
+					entries = keys.filter(key => !packr.skipValues.includes(object[key]));
+				writeMapHeader(entries.length);
+				for (let i = entries.length - 1; i >= 0; i--)
+					stack.push({ kind: 'pair', key: entries[i], value: object[entries[i]] });
+			};
+			const encodeRecordObject = (object) => {
+				const useRecordsOption = packr.useRecords;
+				const recordsEnabled = typeof useRecordsOption === 'function' ?
+					Boolean(useRecordsOption(object)) : useRecordsOption !== false;
+				const keys = Object.keys(object);
+				if (!recordsEnabled) {
+					pushPlainPairs(object, keys);
+					return;
+				}
+				let transition = structures.transitions || (structures.transitions = Object.create(null));
+				let newTransitions = 0;
+				for (const key of keys) {
+					let nextTransition = transition[key];
+					if (!nextTransition) {
+						nextTransition = transition[key] = Object.create(null);
+						newTransitions++;
+					}
+					transition = nextTransition;
+				}
+				let recordId = transition[RECORD_SYMBOL];
+				if (recordId) {
+					if (recordId >= 0x60 && useTwoByteRecords) {
+						target[position++] = ((recordId -= 0x60) & 0x1f) + 0x60;
+						target[position++] = recordId >> 5;
+					} else {
+						target[position++] = recordId;
+					}
+				} else if (newRecord(transition, transition.__keys__ || keys, newTransitions) === false) {
+					pushPlainPairs(object, keys);
+					return;
+				}
+				for (let i = keys.length - 1; i >= 0; i--)
+					stack.push({ kind: 'value', value: object[keys[i]] });
+			};
+
+			while (stack.length) {
+				const task = stack.pop();
+				if (task.kind === 'pair') {
+					let key = task.key;
+					if (packr.coercibleKeyAsNumber && typeof key === 'string') {
+						const numericKey = Number(key);
+						if (!Number.isNaN(numericKey))
+							key = numericKey;
+					}
+					packRecursive(key);
+					stack.push({ kind: 'value', value: task.value });
+					continue;
+				}
+
+				const value = task.value;
+				if (value === null || typeof value !== 'object' && typeof value !== 'function') {
+					packRecursive(value);
+					continue;
+				}
+				if (typeof value === 'function') {
+					packRecursive(value);
+					continue;
+				}
+				if (usesRegisteredExtension(value)) {
+					packRecursive(value);
+					continue;
+				}
+				if (referenceMap) {
+					const referee = referenceMap.get(value);
+					if (referee) {
+						writeReferencePointer(referee);
+						continue;
+					}
+					referenceMap.set(value, { offset: position - start });
+				}
+				if (Array.isArray(value)) {
+					writeArrayHeader(value.length);
+					for (let i = value.length - 1; i >= 0; i--)
+						stack.push({ kind: 'value', value: value[i] });
+					continue;
+				}
+				if (value.constructor === Map) {
+					if (packr.mapAsEmptyObject) {
+						writeMapHeader(0);
+						continue;
+					}
+					const entries = Array.from(value);
+					writeMapHeader(entries.length);
+					for (let i = entries.length - 1; i >= 0; i--)
+						stack.push({ kind: 'pair', key: entries[i][0], value: entries[i][1] });
+					continue;
+				}
+				if (value.constructor !== Object && packr.useToJSON !== false &&
+						typeof value.toJSON === 'function') {
+					const json = value.toJSON();
+					if (json !== value) {
+						stack.push({ kind: 'value', value: json });
+						continue;
+					}
+				}
+				encodeRecordObject(value);
+			}
+		}
 	}
 	useBuffer(buffer) {
 		// this means we are finished using our own buffer and we can write over it safely

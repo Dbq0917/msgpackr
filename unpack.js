@@ -21,6 +21,12 @@ var currentExtensions = [];
 var dataView;
 var arrayAllocationBudget;
 var fragmentEnd = 0;
+const DEEP_READ_PENDING = Symbol('deep-read-pending');
+const DEEP_READ_DEPTH = 96;
+const DEEP_READ_MAX_DEPTH = 65536;
+var readDepth = 0;
+var deepReadStack = null;
+var deepReadRoot;
 var defaultOptions = {
 	useRecords: false,
 	mapsAsObjects: true
@@ -283,7 +289,7 @@ function restoreStructures() {
 	currentStructures.restoreStructures = null;
 }
 
-export function read() {
+function readOne() {
 	let token = src[position++];
 	if (token < 0xa0) {
 		if (token < 0x80) {
@@ -296,6 +302,23 @@ export function read() {
 					if (!structure.read) {
 						structure.read = createStructureReader(structure, token & 0x3f);
 					}
+					if (deepReadStack) {
+						let resolved = structure;
+						const firstId = token & 0x3f;
+						if (structure.highByte === 0) {
+							const highByte = src[position++];
+							if (highByte !== 0) {
+								const id = firstId < 32 ? -((highByte << 5) + firstId) : firstId + (highByte << 5);
+								resolved = currentStructures[id] ||
+									(currentUnpackr.getStructures && loadStructures()[id]);
+								if (!resolved)
+									throw new Error('Record id is not defined for ' + id);
+								if (!resolved.read)
+									resolved.read = createStructureReader(resolved, firstId);
+							}
+						}
+						return pushDeepRecordFrame(resolved);
+					}
 					return structure.read();
 				} else
 					return token;
@@ -303,6 +326,8 @@ export function read() {
 		} else if (token < 0x90) {
 			// map
 			token -= 0x80;
+			if (deepReadStack)
+				return pushDeepMapFrame(token);
 			if (currentUnpackr.mapsAsObjects) {
 				let object = {};
 				for (let i = 0; i < token; i++) {
@@ -321,6 +346,8 @@ export function read() {
 			}
 		} else {
 			token -= 0x90;
+			if (deepReadStack)
+				return pushDeepArrayFrame(token);
 			let array = new Array(token);
 			for (let i = 0; i < token; i++) {
 				array[i] = read();
@@ -457,6 +484,9 @@ export function read() {
 				value = src[position++];
 				if (value == 0x72) {
 					return recordDefinition(src[position++] & 0x3f);
+				} else if (deepReadStack && (value === 0x73 || value === 0x78 || value === 0x65)) {
+					position++;
+					return pushDeepWrapperFrame(value);
 				} else {
 					let extension = currentExtensions[value];
 					if (extension) {
@@ -543,6 +573,219 @@ export function read() {
 
 		}
 	}
+}
+
+export function read() {
+	if (deepReadStack)
+		return readOne();
+	if (readDepth >= DEEP_READ_DEPTH)
+		return runDeepRead();
+	readDepth++;
+	try {
+		return readOne();
+	} finally {
+		readDepth--;
+	}
+}
+
+function runDeepRead() {
+	deepReadStack = [{ kind: 'root' }];
+	deepReadRoot = undefined;
+	try {
+		while (deepReadStack.length) {
+			const value = read();
+			if (value === DEEP_READ_PENDING)
+				continue;
+			deliverDeepReadValue(value);
+		}
+		return deepReadRoot;
+	} finally {
+		deepReadStack = null;
+	}
+}
+
+function deliverDeepReadValue(value) {
+	let delivered = value;
+	while (deepReadStack.length) {
+		const frame = deepReadStack[deepReadStack.length - 1];
+		if (frame.kind === 'root') {
+			deepReadRoot = delivered;
+			deepReadStack.pop();
+			return;
+		}
+		frame.accept(delivered);
+		if (!frame.isComplete())
+			return;
+		delivered = frame.build();
+		deepReadStack.pop();
+	}
+}
+
+function pushDeepArrayFrame(length) {
+	if (deepReadStack.length >= DEEP_READ_MAX_DEPTH)
+		throw new RangeError('Maximum MessagePack nesting depth exceeded');
+	if (length === 0)
+		return currentUnpackr.freezeData ? Object.freeze([]) : [];
+	deepReadStack.push({
+		kind: 'array',
+		values: new Array(length),
+		index: 0,
+		accept(value) { this.values[this.index++] = value; },
+		isComplete() { return this.index === this.values.length; },
+		build() { return currentUnpackr.freezeData ? Object.freeze(this.values) : this.values; }
+	});
+	return DEEP_READ_PENDING;
+}
+
+function pushDeepMapFrame(length) {
+	if (deepReadStack.length >= DEEP_READ_MAX_DEPTH)
+		throw new RangeError('Maximum MessagePack nesting depth exceeded');
+	if (length === 0)
+		return currentUnpackr.mapsAsObjects ?
+			(currentUnpackr.freezeData ? Object.freeze({}) : {}) : new Map();
+	if (currentUnpackr.mapsAsObjects) {
+		const target = {};
+		deepReadStack.push({
+			kind: 'object-map',
+			count: length * 2,
+			index: 0,
+			key: null,
+			target,
+			accept(value) {
+				if (this.index % 2 === 0)
+					this.key = value;
+				else {
+					let key = asSafeString(this.key);
+					if (key === '__proto__')
+						key = '__proto_';
+					this.target[key] = value;
+				}
+				this.index++;
+			},
+			isComplete() { return this.index === this.count; },
+			build() { return currentUnpackr.freezeData ? Object.freeze(this.target) : this.target; }
+		});
+	} else {
+		const target = new Map();
+		deepReadStack.push({
+			kind: 'map',
+			count: length * 2,
+			index: 0,
+			key: null,
+			target,
+			accept(value) {
+				if (this.index % 2 === 0)
+					this.key = value;
+				else
+					this.target.set(this.key, value);
+				this.index++;
+			},
+			isComplete() { return this.index === this.count; },
+			build() { return target; }
+		});
+	}
+	return DEEP_READ_PENDING;
+}
+
+function pushDeepRecordFrame(structure) {
+	if (deepReadStack.length >= DEEP_READ_MAX_DEPTH)
+		throw new RangeError('Maximum MessagePack nesting depth exceeded');
+	if (structure.length === 0)
+		return currentUnpackr.freezeData ? Object.freeze({}) : {};
+	const target = {};
+	deepReadStack.push({
+		kind: 'record',
+		keys: structure,
+		target,
+		index: 0,
+		accept(value) {
+			let key = this.keys[this.index++];
+			if (key === '__proto__')
+				key = '__proto_';
+			this.target[key] = value;
+		},
+		isComplete() { return this.index === this.keys.length; },
+		build() { return currentUnpackr.freezeData ? Object.freeze(this.target) : this.target; }
+	});
+	return DEEP_READ_PENDING;
+}
+
+function pushDeepWrapperFrame(kind) {
+	if (deepReadStack.length >= DEEP_READ_MAX_DEPTH)
+		throw new RangeError('Maximum MessagePack nesting depth exceeded');
+	deepReadStack.push({
+		kind: 'wrapper',
+		wrapperKind: kind,
+		value: undefined,
+		hasValue: false,
+		accept(value) { this.value = value; this.hasValue = true; },
+		isComplete() { return this.hasValue; },
+		build() {
+			if (this.wrapperKind === 0x73)
+				return new Set(this.value);
+			if (this.wrapperKind === 0x78)
+				return new RegExp(this.value[0], this.value[1]);
+			if (this.wrapperKind === 0x65)
+				return createErrorFromData(this.value);
+			return this.value;
+		}
+	});
+	return DEEP_READ_PENDING;
+}
+
+function deepPointerValue(id) {
+	if (currentUnpackr.structuredClone === false)
+		throw new Error('Structured clone extension is disabled');
+	if (!referenceMap)
+		referenceMap = new Map();
+	const refEntry = referenceMap.get(id);
+	if (!refEntry)
+		throw new Error('Structured clone reference ' + id + ' is not defined');
+	refEntry.used = true;
+	return refEntry.target;
+}
+
+function pushDeepIdFrame(id) {
+	if (deepReadStack.length >= DEEP_READ_MAX_DEPTH)
+		throw new RangeError('Maximum MessagePack nesting depth exceeded');
+	if (currentUnpackr.structuredClone === false)
+		throw new Error('Structured clone extension is disabled');
+	if (!referenceMap)
+		referenceMap = new Map();
+	const token = src[position];
+	let target;
+	if (token >= 0x90 && token < 0xa0 || token == 0xdc || token == 0xdd)
+		target = [];
+	else if (token >= 0x80 && token < 0x90 || token == 0xde || token == 0xdf)
+		target = currentUnpackr.mapsAsObjects ? {} : new Map();
+	else if ((token >= 0xc7 && token <= 0xc9 || token >= 0xd4 && token <= 0xd8) && src[position + 1] === 0x73)
+		target = new Set();
+	else
+		target = {};
+	const refEntry = { target };
+	referenceMap.set(id, refEntry);
+	deepReadStack.push({
+		kind: 'id',
+		refEntry,
+		targetProperties: undefined,
+		hasValue: false,
+		accept(value) { this.targetProperties = value; this.hasValue = true; },
+		isComplete() { return this.hasValue; },
+		build() {
+			const properties = this.targetProperties;
+			if (!this.refEntry.used)
+				return this.refEntry.target = properties;
+			Object.assign(this.refEntry.target, properties);
+			if (this.refEntry.target instanceof Map)
+				for (const [key, value] of properties.entries())
+					this.refEntry.target.set(key, value);
+			if (this.refEntry.target instanceof Set)
+				for (const value of Array.from(properties))
+					this.refEntry.target.add(value);
+			return this.refEntry.target;
+		}
+	});
+	return DEEP_READ_PENDING;
 }
 const validName = /^[a-zA-Z_$][a-zA-Z\d_$]*$/;
 function createStructureReader(structure, firstId) {
@@ -777,6 +1020,8 @@ function readArray(length) {
 	// arrays each pass that per-array check yet still pre-allocate, so also spend from a per-decode
 	// budget of the remaining bytes -- the summed lengths of any valid tree stay under it
 	if (length > srcEnd - position || (arrayAllocationBudget -= length) < 0) throw endOfMessagePackError(position + length);
+	if (deepReadStack)
+		return pushDeepArrayFrame(length);
 	let array = new Array(length);
 	for (let i = 0; i < length; i++) {
 		array[i] = read();
@@ -788,6 +1033,8 @@ function readArray(length) {
 
 function readMap(length) {
 	if (length > (srcEnd - position) / 2) throw endOfMessagePackError(position + 2 * length); // each entry needs at least two bytes
+	if (deepReadStack)
+		return pushDeepMapFrame(length);
 	if (currentUnpackr.mapsAsObjects) {
 		let object = {};
 		for (let i = 0; i < length; i++) {
@@ -1011,6 +1258,15 @@ function readExt(length) {
 	// the payload is handed to the extension, so it must be complete
 	if (length >= srcEnd - position) throw endOfMessagePackError(position + 1 + length);
 	let type = src[position++];
+	if (deepReadStack && (type === 0x69 || type === 0x70 || type === 0x73 || type === 0x78 || type === 0x65)) {
+		const dataStart = position;
+		position += length;
+		if (type === 0x70)
+			return deepPointerValue(dataView.getUint32(dataStart));
+		if (type === 0x69)
+			return pushDeepIdFrame(dataView.getUint32(dataStart));
+		return pushDeepWrapperFrame(type);
+	}
 	if (currentExtensions[type]) {
 		let end;
 		return currentExtensions[type](src.subarray(position, end = (position += length)), (readPosition) => {
@@ -1103,8 +1359,22 @@ function asSafeString(property) {
 }
 // the registration of the record definition extension (as "r")
 const recordDefinition = (id, highByte) => {
-	let structure = read().map(asSafeString); // ensure that all keys are strings and
-	// that the array is mutable
+	let structure;
+	if (deepReadStack) {
+		const savedDeepStack = deepReadStack;
+		const savedReadDepth = readDepth;
+		deepReadStack = null;
+		readDepth = 0;
+		try {
+			structure = read().map(asSafeString);
+		} finally {
+			deepReadStack = savedDeepStack;
+			readDepth = savedReadDepth;
+		}
+	} else {
+		structure = read().map(asSafeString); // ensure that all keys are strings and
+		// that the array is mutable
+	}
 	let firstByte = id;
 	if (highByte !== undefined) {
 		id = id < 32 ? -((highByte << 5) + id) : ((highByte << 5) + id);
@@ -1126,6 +1396,8 @@ const recordDefinition = (id, highByte) => {
 	// would misinterpret the first value byte as a high byte — corrupting two-byte own-record
 	// definitions (0xd5 0x72 ...). createStructureReader stashes the un-wrapped body reader on
 	// structure.read0 precisely for this immediate post-definition read.
+	if (deepReadStack)
+		return pushDeepRecordFrame(structure);
 	return (structure.read0 || structure.read)();
 };
 currentExtensions[0] = () => {}; // notepack defines extension 0 to mean undefined, so use that as the default here
@@ -1164,8 +1436,7 @@ currentExtensions[0x42] = data => {
 let errors = {
 	Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError, AggregateError: typeof AggregateError === 'function' ? AggregateError : null,
 };
-currentExtensions[0x65] = () => {
-	let data = read();
+function createErrorFromData(data) {
 	if (data[0] === 'AggregateError' && errors.AggregateError) {
 		// AggregateError(errors, message, options): the flat [name, message, cause] shape used for
 		// other errors would put the message where the iterable goes, which is how a round-tripped
@@ -1181,6 +1452,8 @@ currentExtensions[0x65] = () => {
 	return errors[data[0]](data[1], { cause: data[2] });
 };
 
+currentExtensions[0x65] = () => createErrorFromData(read());
+
 currentExtensions[0x69] = (data) => {
 	// id extension (for structured clones)
 	if (currentUnpackr.structuredClone === false) throw new Error('Structured clone extension is disabled');
@@ -1193,7 +1466,7 @@ currentExtensions[0x69] = (data) => {
 	if (token >= 0x90 && token < 0xa0 || token == 0xdc || token == 0xdd)
 		target = [];
 	else if (token >= 0x80 && token < 0x90 || token == 0xde || token == 0xdf)
-		target = new Map();
+		target = currentUnpackr.mapsAsObjects ? {} : new Map();
 	else if ((token >= 0xc7 && token <= 0xc9 || token >= 0xd4 && token <= 0xd8) && src[position + 1] === 0x73)
 		target = new Set();
 	else
@@ -1210,10 +1483,9 @@ currentExtensions[0x69] = (data) => {
 		Object.assign(target, targetProperties);
 	}
 
-	// copy over map/set entries if we're able to
-	if (target instanceof Map)
+	if (target instanceof Map && targetProperties instanceof Map)
 		for (let [k, v] of targetProperties.entries()) target.set(k, v);
-	if (target instanceof Set)
+	if (target instanceof Set && targetProperties instanceof Set)
 		for (let i of Array.from(targetProperties)) target.add(i);
 	return target;
 };
@@ -1302,7 +1574,12 @@ function saveState(callback) {
 	let savedPackr = currentUnpackr;
 	let savedSequentialMode = sequentialMode;
 	let savedFragmentEnd = fragmentEnd;
+	let savedReadDepth = readDepth;
+	let savedDeepReadStack = deepReadStack;
+	let savedDeepReadRoot = deepReadRoot;
 	fragmentEnd = 0;
+	readDepth = 0;
+	deepReadStack = null;
 	try {
 		return callback();
 	} catch (error) {
@@ -1329,6 +1606,9 @@ function saveState(callback) {
 		currentStructures.splice(0, currentStructures.length, ...savedStructuresContents);
 		currentUnpackr = savedPackr;
 		dataView = new DataView(src.buffer, src.byteOffset, src.byteLength);
+		readDepth = savedReadDepth;
+		deepReadStack = savedDeepReadStack;
+		deepReadRoot = savedDeepReadRoot;
 	}
 }
 export function clearSource() {
